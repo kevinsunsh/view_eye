@@ -22,71 +22,10 @@ from PIL import Image
 #     OpenEXR = None  # type: ignore
 #     Imath = None  # type: ignore
 from agent_memory.user_info.manager import DBManager as UserInfoManager
-from agent_memory.prompt_manager.scene_iteams.manager import DBManager as SceneItemEntryManager
+from agent_memory.prompt_manager.scene_iteams_v2.manager import DBManager as SceneItemsManager
 from agent_memory.prompt_manager.scene_info.manager import DBManager as SceneInfoManager
 from agent_memory.prompt_manager.char_instance_info.manager import DBManager as CharInstanceInfoManager
 
-# --------------- 通用工具 ---------------
-def build_rts_matrix(translation: List[float], rotation_deg: List[float], scale: List[float]) -> np.ndarray:
-    """
-    构建 4x4 的旋转-平移-缩放变换矩阵。
-
-    Args:
-        translation: [tx, ty, tz]
-        rotation_deg: [rx_deg, ry_deg, rz_deg] 依次为绕 X、Y、Z 轴的欧拉角(度)，右手坐标系，按 Z·Y·X 组合
-        scale: [sx, sy, sz]
-
-    Returns:
-        形如 (4,4) 的 numpy 矩阵，等于 T @ R @ S
-    """
-    tx, ty, tz = float(translation[0]), float(translation[1]), float(translation[2])
-    sx, sy, sz = float(scale[0]), float(scale[1]), float(scale[2])
-    rx, ry, rz = np.deg2rad([rotation_deg[0], rotation_deg[1], rotation_deg[2]])
-
-    # 绕 X 轴旋转
-    cx, sxn = np.cos(rx), np.sin(rx)
-    Rx = np.array([
-        [1.0, 0.0, 0.0],
-        [0.0, cx, -sxn],
-        [0.0, sxn, cx]
-    ], dtype=np.float64)
-
-    # 绕 Y 轴旋转
-    cy, syn = np.cos(ry), np.sin(ry)
-    Ry = np.array([
-        [cy, 0.0, syn],
-        [0.0, 1.0, 0.0],
-        [-syn, 0.0, cy]
-    ], dtype=np.float64)
-
-    # 绕 Z 轴旋转
-    cz, szn = np.cos(rz), np.sin(rz)
-    Rz = np.array([
-        [cz, -szn, 0.0],
-        [szn, cz, 0.0],
-        [0.0, 0.0, 1.0]
-    ], dtype=np.float64)
-
-    # 组合旋转：Z · Y · X（常用的航向-俯仰-横滚顺序）
-    R3 = Rz @ Ry @ Rx
-
-    # 嵌入到 4x4
-    R4 = np.eye(4, dtype=np.float64)
-    R4[:3, :3] = R3
-
-    # 缩放矩阵（各向异性）
-    S4 = np.eye(4, dtype=np.float64)
-    S4[0, 0] = sx
-    S4[1, 1] = sy
-    S4[2, 2] = sz
-
-    # 平移矩阵
-    T4 = np.eye(4, dtype=np.float64)
-    T4[:3, 3] = [tx, ty, tz]
-
-    # 最终变换：先缩放，再旋转，最后平移
-    M = T4 @ (R4 @ S4)
-    return M
 def _extract_and_parse_json_array(text: str):
     """
     从包含 Markdown 代码块或纯文本的字符串中提取并解析 JSON 数组。
@@ -325,9 +264,6 @@ def cluster_ocr_results(ocr_results, distance_threshold=50):
         del cluster['confidences']
     
     return clusters
-
-# 导入数据库相关模块
-from agent_memory.prompt_manager.scene_iteams.manager import DBManager as SceneItemsManager
 
 class ChatModel():
     def __init__(self, model_name: str, model_provider: str, api_key: str, api_base: str):
@@ -700,6 +636,74 @@ def correct_detection_with_vl(chat_model, image_base64_str: str, detection_resul
         print(f"VL模型修正失败: {e}")
         return []
 
+def correct_detection_with_vl_single(chat_model, image_base64_str: str) -> Dict:
+    """
+    使用VL模型修正YOLO检测结果的类别
+    
+    Args:
+        chat_model: 聊天模型实例
+        image_base64_str: 图片Base64字符串
+        detection_results: YOLO检测结果列表
+        
+    Returns:
+        修正后的检测结果列表
+    """
+    correction_prompt = f"""
+请根据图片中的实际内容，为框选的对象提供最符合画面内容的、合理而详细的对象描述。
+
+## 输出格式
+请按照以下JSON格式输出修正结果：
+```json
+  {{'type': 'type_name', 'desc': '详细的对象描述'}}
+```
+"""
+    
+    messages = [{
+        "role": "system",
+        "content": correction_prompt
+    }, {
+        "role": "user",
+        "content": [
+            {
+                "image_url": {"url": f"data:image/jpeg;base64,{image_base64_str}"},
+                "type": "image_url"
+            },
+            {
+                "text": "以上是我框选的检测结果",
+                "type": "text"
+            }
+        ]
+    }]
+
+    # messages = [{
+    #     "role": "user",
+    #     "content": [
+    #         {
+    #             "image_url": {"url": image_path},
+    #             "type": "image_url"
+    #         },
+    #         {
+    #             "text": "图里有什么",
+    #             "type": "text"
+    #         }
+    #     ]
+    # }]
+    
+    try:
+        response = chat_model.invoke(messages, extra_body={"thinking": {"type": "disabled"}})
+        print(f"VL模型修正响应: {response.content}")
+        
+        # 解析JSON响应（更健壮）
+        try:
+            corrections = _extract_and_parse_json_array(response.content)
+            return corrections
+        except Exception as pe:
+            print(f"VL模型修正JSON解析失败: {pe}")
+            return []
+    except Exception as e:
+        print(f"VL模型修正失败: {e}")
+        return []
+
 def handle_position(user_id:str, chat_id:str):
     chat_model = ChatModel(
         model_name=os.environ.get("VLM_MODEL_NAME", "doubao-seed-1-6-vision-250815"),
@@ -791,20 +795,20 @@ def handle_position(user_id:str, chat_id:str):
     result = results[0]
     # result.save(f"look_{user_id}_{chat_id}.jpg")
     # Get the annotated image (plot)
-    annotated_img = results[0].plot()  # returns a BGR numpy array
-    # Convert BGR to RGB (PIL expects RGB)
-    annotated_img_rgb = annotated_img[..., ::-1]
-    # Convert to PIL Image
-    pil_img = Image.fromarray(annotated_img_rgb)
-    # Save to BytesIO buffer as PNG (or JPEG)
-    buffer = BytesIO()
-    pil_img.save(buffer, format="JPEG")
-    img_bytes = buffer.getvalue()
+    # annotated_img = results[0].plot()  # returns a BGR numpy array
+    # # Convert BGR to RGB (PIL expects RGB)
+    # annotated_img_rgb = annotated_img[..., ::-1]
+    # # Convert to PIL Image
+    # pil_img = Image.fromarray(annotated_img_rgb)
+    # # Save to BytesIO buffer as PNG (or JPEG)
+    # buffer = BytesIO()
+    # pil_img.save(buffer, format="JPEG")
+    # img_bytes = buffer.getvalue()
 
-    # Encode to Base64
-    base64_str = base64.b64encode(img_bytes).decode('utf-8')
-    print("=== YOLO检测结果解析 ===")
-    print(f"检测到的对象数量: {len(results[0].boxes) if results[0].boxes is not None else 0}")
+    # # Encode to Base64
+    # base64_str = base64.b64encode(img_bytes).decode('utf-8')
+    # print("=== YOLO检测结果解析 ===")
+    # print(f"检测到的对象数量: {len(results[0].boxes) if results[0].boxes is not None else 0}")
     
     # 使用EasyOCR识别文字
     # print("\n=== OCR文字识别 ===")
@@ -828,8 +832,6 @@ def handle_position(user_id:str, chat_id:str):
             # 获取坐标
             xyxy = box.xyxy[0].cpu().numpy()  # [x1, y1, x2, y2]
             conf = box.conf[0].cpu().numpy()  # 置信度
-            if conf < 0.5:
-                continue
             cls = int(box.cls[0].cpu().numpy())  # 类别ID
             
             class_name = result.names.get(cls, 'Unknown') if hasattr(result, 'names') and result.names else 'Unknown'
@@ -952,16 +954,14 @@ def handle_position(user_id:str, chat_id:str):
         print(f"读取 depth.png 失败: {e}")
     # 视口矩形
     view_rect = (0, 0, img_w, img_h)
-    
-    # 批量存储：两阶段
-    # 阶段1：计算世界坐标并基于距离复用已有 Item，仅更新坐标等动态字段
-    # 阶段2：对未匹配的新项使用 VLM 更正，再批量写入
+
+    # 使用新的 add_item 方法，自动去重融合
     if detection_results:
         try:
-            print("\n=== 第一阶段：匹配已有项并批量更新坐标 ===")
+            print("\n=== 处理检测结果 ===")
             db_manager = SceneItemsManager()
             
-            # 获取场景ID（用于距离匹配与写库）
+            # 获取场景ID
             scene_info = SceneInfoManager().get_scene_info_by_scene_name(scene_name)
             scene_id = scene_info.scene_id
             char_instance_info = CharInstanceInfoManager().get_char_instance_info_by_user_and_chat_id(user_id, chat_id)
@@ -970,14 +970,9 @@ def handle_position(user_id:str, chat_id:str):
             else:
                 if char_instance_info.current_scene_id != scene_id:
                     CharInstanceInfoManager().upsert_char_instance_info(user_id, chat_id, current_scene_id=scene_id, view_matrix=char_instance_info.view_matrix, projection_matrix=char_instance_info.projection_matrix, char_status=char_instance_info.char_status)
-            # 先为全部检测计算世界坐标
-            matched_nodes = []
-            unmatched_indices = []
-            world_positions = []
-            world_sizes = []
-            base_names: List[str] = []
+            
             for idx, detection in enumerate(detection_results):
-                # 初始名称/描述（仅未匹配用于二阶段纠正前的占位）
+                # 初始名称/描述
                 if detection['type'] == 'object':
                     base_name = detection.get('class_name', 'Unknown')
                     base_desc = detection.get('class_name', '无描述')
@@ -991,257 +986,92 @@ def handle_position(user_id:str, chat_id:str):
                 translation_vec = [0.0, 0.0, 0.0]
                 world_size = 0.3
                 if inv_proj_matrix is not None and inv_view_matrix is not None and depth_linear is not None and camera_position is not None and camera_forward is not None:
-                    try:
-                        # 获取检测区域的边界
-                        x1 = int(np.clip(np.floor(detection['x1']), 0, img_w - 1))
-                        y1 = int(np.clip(np.floor(detection['y1']), 0, img_h - 1))
-                        x2 = int(np.clip(np.floor(detection['x2']), 0, img_w - 1))
-                        y2 = int(np.clip(np.floor(detection['y2']), 0, img_h - 1))
-                        
-                        # 确保区域有效
-                        if x2 > x1 and y2 > y1:
-                            # 获取检测区域内的深度值并找到中值
-                            detection_depth_region = depth_linear[y1:y2, x1:x2]
-                            # 过滤掉无效的深度值（通常为0或负数）
-                            valid_depths = detection_depth_region[detection_depth_region > 0]
-                            if len(valid_depths) > 0:
-                                depth_value = float(np.median(valid_depths))
-                            else:
-                                # 如果没有有效深度值，使用中心点
-                                u0 = int(np.clip(np.floor(cx_px), 0, img_w - 1))
-                                v0 = int(np.clip(np.floor(cy_px), 0, img_h - 1))
-                                depth_value = float(depth_linear[v0, u0])
+                    # 获取检测区域的边界
+                    x1 = int(np.clip(np.floor(detection['x1']), 0, img_w - 1))
+                    y1 = int(np.clip(np.floor(detection['y1']), 0, img_h - 1))
+                    x2 = int(np.clip(np.floor(detection['x2']), 0, img_w - 1))
+                    y2 = int(np.clip(np.floor(detection['y2']), 0, img_h - 1))
+                    
+                    # 确保区域有效
+                    if x2 > x1 and y2 > y1:
+                        # 获取检测区域内的深度值并找到中值
+                        detection_depth_region = depth_linear[y1:y2, x1:x2]
+                        # 过滤掉无效的深度值（通常为0或负数）
+                        valid_depths = detection_depth_region[detection_depth_region > 0]
+                        if len(valid_depths) > 0:
+                            depth_value = float(np.median(valid_depths))
                         else:
-                            # 如果区域无效，使用中心点
+                            # 如果没有有效深度值，使用中心点
                             u0 = int(np.clip(np.floor(cx_px), 0, img_w - 1))
                             v0 = int(np.clip(np.floor(cy_px), 0, img_h - 1))
                             depth_value = float(depth_linear[v0, u0])
-                        world = world_position_from_depth(
-                            np.array([cx_px, cy_px], dtype=np.float64),
-                            view_rect,
-                            inv_view_matrix,
-                            inv_proj_matrix,
-                            camera_position,
-                            camera_forward,
-                            depth_value,
+                    else:
+                        # 如果区域无效，使用中心点
+                        u0 = int(np.clip(np.floor(cx_px), 0, img_w - 1))
+                        v0 = int(np.clip(np.floor(cy_px), 0, img_h - 1))
+                        depth_value = float(depth_linear[v0, u0])
+                    world = world_position_from_depth(
+                        np.array([cx_px, cy_px], dtype=np.float64),
+                        view_rect,
+                        inv_view_matrix,
+                        inv_proj_matrix,
+                        camera_position,
+                        camera_forward,
+                        depth_value,
+                    )
+                    world_size = screen_distance_to_world_distance(
+                        np.array([detection['x2'], detection['y2']], dtype=np.float64),
+                        np.array([detection['x1'], detection['y1']], dtype=np.float64),
+                        depth_value,
+                        depth_value,
+                        view_rect,
+                        inv_view_matrix,
+                        inv_proj_matrix,
+                        camera_position,
+                        camera_forward,
+                    )
+                    translation_vec = [float(world[0]), float(world[1]), float(world[2])]
+                    is_new_item, item_id = db_manager.add_item(
+                        session_id=chat_id,
+                        scene_id=scene_id,
+                        item_type=base_name,
+                        world_pos=np.array(translation_vec),
+                        world_bb=np.array([world[0], world[1], world[2], world_size, world_size, world_size]),
+                        confidence=detection['conf']
+                    )
+                    if is_new_item:
+                        result = results[0]
+                        # 克隆原始图像
+                        img_copy = look_img.copy()
+                        # 提取单个 box 信息
+                        xyxy = [x1, y1, x2, y2]
+                        # 绘制矩形框和标签
+                        cv2.rectangle(img_copy, (xyxy[0], xyxy[1]), (xyxy[2], xyxy[3]), (0, 255, 0), 2)
+                        cv2.putText(img_copy, base_name, (xyxy[0], xyxy[1] - 10),
+                                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
+                        # 保存或显示第 i 个结果
+                        cv2.imwrite(f"look_{user_id}_{chat_id}_box_{idx}.jpg", img_copy)
+                        # Save to BytesIO buffer as PNG (or JPEG)
+                        _, img_encoded = cv2.imencode('.jpg', img_copy)
+                        buffer = BytesIO(img_encoded.tobytes())
+                        img_bytes = buffer.getvalue()
+                        # Encode to Base64
+                        base64_str = base64.b64encode(img_bytes).decode('utf-8')
+                        corrected_desc = correct_detection_with_vl_single(chat_model, base64_str)
+                        # 生成描述向量
+                        desc_vec = embedding_model.embed(corrected_desc['desc']) if corrected_desc else None
+                        
+                        # 更新物品描述
+                        db_manager.update_item_description(
+                            session_id=chat_id,
+                            scene_id=scene_id,
+                            item_id=item_id,
+                            description=corrected_desc['desc'],
+                            description_vector=desc_vec
                         )
-                        world_size = screen_distance_to_world_distance(
-                            np.array([detection['x2'], detection['y2']], dtype=np.float64),
-                            np.array([detection['x1'], detection['y1']], dtype=np.float64),
-                            depth_value,
-                            depth_value,
-                            view_rect,
-                            inv_view_matrix,
-                            inv_proj_matrix,
-                            camera_position,
-                            camera_forward,
-                        )
-                        translation_vec = [float(world[0]), float(world[1]), float(world[2])]
-                    except Exception as e:
-                        print(f"屏幕->世界坐标转换失败(idx={idx}): {e}")
-                world_positions.append(translation_vec)
-                world_sizes.append(world_size)
-                base_names.append(base_name)
-            # try:
-            #     if 'proj_matrix' in locals() and 'view_matrix' in locals():
-            #         view_proj_matrix = proj_matrix @ view_matrix
-            #         existing_items = db_manager.get_scene_items_by_distance(camera_position, 100000, scene_id, ["Nova", "Zoe", "Eva", "Nova老", "nova", "MHC_Talker"])
-            #         existing_items = db_manager.get_scene_items_in_frustum_by_view_proj(view_proj_matrix, existing_items)
-            # except Exception as _:
-            #     pass
-            item_type_groups = {}
-            for item_type in base_names:
-                if item_type not in item_type_groups:
-                    item_type_groups[item_type] = db_manager.get_scene_items_by_type(scene_id, item_type)
-            # view_proj_matrix = view_matrix @ proj_matrix
-            # existing_items = db_manager.query_items_in_frustum_by_vp(scene_id, view_proj_matrix)
-            # AABB 相交匹配（同类型/前缀），相交则认为同一ID；如多项相交，取交叠体积最大的
-            # def nearest_existing_id(pos: list[float], base_name: str, size: float) -> str:
-            #     half = max(0.01, float(size) / 2.0)
-            #     new_min = [pos[0] - half, pos[1] - half, pos[2] - half]
-            #     new_max = [pos[0] + half, pos[1] + half, pos[2] + half]
-            #     def overlap1d(a_min: float, a_max: float, b_min: float, b_max: float) -> float:
-            #         return max(0.0, min(a_max, b_max) - max(a_min, b_min))
-            #     def overlap_volume(a_min, a_max, b_min, b_max) -> float:
-            #         ox = overlap1d(a_min[0], a_max[0], b_min[0], b_max[0])
-            #         oy = overlap1d(a_min[1], a_max[1], b_min[1], b_max[1])
-            #         oz = overlap1d(a_min[2], a_max[2], b_min[2], b_max[2])
-            #         return ox * oy * oz
-            #     best_item = None
-            #     best_vol = 0.0
-            #     candidates = item_type_groups.get(base_name, [])
-            #     for item in candidates:
-            #         it = item.to_dict()
-            #         ex_min = [
-            #             float(it.get('world_bb_x', it.get('world_pos_x', 0.0))),
-            #             float(it.get('world_bb_y', it.get('world_pos_y', 0.0))),
-            #             float(it.get('world_bb_z', it.get('world_pos_z', 0.0)))
-            #         ]
-            #         ex_max = [
-            #             ex_min[0] + float(it.get('world_bb_w', 0.0)),
-            #             ex_min[1] + float(it.get('world_bb_h', 0.0)),
-            #             ex_min[2] + float(it.get('world_bb_d', 0.0))
-            #         ]
-            #         vol = overlap_volume(new_min, new_max, ex_min, ex_max)
-            #         if vol > best_vol:
-            #             best_vol = vol
-            #             best_item = it
-            #     return best_item if best_vol > 0.0 else None
-            # 第一阶段：匹配已知对象并更新位置/bbox，识别新对象
-            print("\n=== 第一阶段：匹配已知对象并识别新对象 ===")
-            
-            def is_point_in_bbox(point, bbox_min, bbox_max):
-                """检查点是否在包围盒内"""
-                return (bbox_min[0] <= point[0] <= bbox_max[0] and
-                        bbox_min[1] <= point[1] <= bbox_max[1] and
-                        bbox_min[2] <= point[2] <= bbox_max[2])
-            
-            def find_matching_item(pos, item_type, existing_items):
-                """在现有物品中查找匹配的物品（同类型且在bbox内）"""
-                for item in existing_items:
-                    item_dict = item.to_dict() if hasattr(item, 'to_dict') else item
-                    if item_dict.get('item_type') == item_type:
-                        # 计算现有物品的bbox
-                        ex_bb_x = float(item_dict.get('world_bb_x', item_dict.get('world_pos_x', 0.0)))
-                        ex_bb_y = float(item_dict.get('world_bb_y', item_dict.get('world_pos_y', 0.0)))
-                        ex_bb_z = float(item_dict.get('world_bb_z', item_dict.get('world_pos_z', 0.0)))
-                        ex_bb_w = float(item_dict.get('world_bb_w', 0.0))
-                        ex_bb_h = float(item_dict.get('world_bb_h', 0.0))
-                        ex_bb_d = float(item_dict.get('world_bb_d', 0.0))
-                        
-                        bbox_min = [ex_bb_x, ex_bb_y, ex_bb_z]
-                        bbox_max = [ex_bb_x + ex_bb_w, ex_bb_y + ex_bb_h, ex_bb_z + ex_bb_d]
-                        
-                        if is_point_in_bbox(pos, bbox_min, bbox_max):
-                            return item_dict
-                return None
-            
-            batch_update_nodes = []  # 用于更新已知对象的节点
-            new_items = []  # 新对象列表
-            
-            for idx, detection in enumerate(detection_results):
-                pos = world_positions[idx]
-                size = world_sizes[idx]
-                if pos is None:
-                    continue
-                
-                item_type = detection.get('class_name', 'Unknown') if detection['type'] == 'object' else 'text'
-                
-                # 在相同类型的现有物品中查找匹配项
-                existing_items = item_type_groups.get(item_type, [])
-                matched_item = find_matching_item(pos, item_type, existing_items)
-                
-                if matched_item:
-                    # 找到匹配的已知对象，只更新位置和bbox
-                    print(f"🔄 更新已知对象: {matched_item.get('item_name', item_type)}")
-                    
-                    half = max(0.01, float(size) / 2.0)
-                    bb_min = [pos[0] - half, pos[1] - half, pos[2] - half]
-                    bb_max = [pos[0] + half, pos[1] + half, pos[2] + half]
-                    
-                    node = {
-                        'item_type': item_type,
-                        'item_name': matched_item.get('item_name', item_type),
-                        'description': matched_item.get('description', item_type),
-                        'description_vector': matched_item.get('description_vector', []),
-                        'translation': pos,
-                        'extras': {
-                            'tags': [matched_item.get('item_id', f"{item_type}_0")],
-                            'boundingBox': {
-                                'min': bb_min,
-                                'max': bb_max
-                            },
-                            'actions': matched_item.get('actions', {}),
-                            'skills': matched_item.get('skills', {}),
-                            'detection_type': detection['type'],
-                            'confidence': detection['conf'],
-                            'class_id': detection.get('class_id', -1),
-                            'original_class': detection.get('class_name', 'Unknown')
-                        }
-                    }
-                    batch_update_nodes.append(node)
-                else:
-                    # 未找到匹配项，认为是新对象
-                    print(f"🆕 发现新对象: {item_type}")
-                    new_items.append({
-                        'detection': detection,
-                        'pos': pos,
-                        'size': size,
-                        'idx': idx
-                    })
-            
-            # 批量更新已知对象
-            if batch_update_nodes:
-                _ = db_manager.upsert_scene_items_batch(scene_id, batch_update_nodes)
-                print(f"✅ 已更新 {len(batch_update_nodes)} 个已知对象")
-            
-            # 第二阶段：对新对象进行 VLM 优化
-            if new_items:
-                print(f"\n=== 第二阶段：对 {len(new_items)} 个新对象进行 VLM 优化 ===")
-                
-                # 提取检测对象用于 VLM 处理
-                new_detections = [item['detection'] for item in new_items if item['detection']['type'] == 'object']
-                
-                if new_detections:
-                    print(f"🔍 开始对 {len(new_detections)} 个新对象进行 VLM 优化...")
-                    obj_corr = correct_detection_with_vl(chat_model, base64_str, new_detections)
-                    
-                    # 创建优化后的节点数据
-                    batch_optimized_nodes = []
-                    for j, item_info in enumerate(new_items):
-                        if item_info['detection']['type'] != 'object':
-                            continue
-                            
-                        det = item_info['detection']
-                        pos = item_info['pos']
-                        size = item_info['size']
-                        
-                        # 获取 VLM 优化结果
-                        corrected_name = obj_corr[j].get('corrected_class', det.get('class_name', 'Unknown')) if obj_corr and j < len(obj_corr) else det.get('class_name', 'Unknown')
-                        corrected_desc = obj_corr[j].get('desc', corrected_name) if obj_corr and j < len(obj_corr) else corrected_name
-                        desc_vec = embedding_model.embed(corrected_desc) if corrected_desc else []
-                        
-                        # 计算包围盒
-                        half = max(0.01, float(size) / 2.0)
-                        bb_min = [pos[0] - half, pos[1] - half, pos[2] - half]
-                        bb_max = [pos[0] + half, pos[1] + half, pos[2] + half]
-                        
-                        item_type = det.get('class_name', 'Unknown')
-                        # 为新对象生成新的索引
-                        current_count = len([item for item in item_type_groups.get(item_type, []) if item])
-                        item_id = f"{item_type}_{current_count}"
-                        
-                        node = {
-                            'item_type': item_type,
-                            'item_name': corrected_name,
-                            'description': corrected_desc,
-                            'description_vector': desc_vec,
-                            'translation': pos,
-                            'extras': {
-                                'tags': [item_id],
-                                'boundingBox': {
-                                    'min': bb_min,
-                                    'max': bb_max
-                                },
-                                'actions': {},
-                                'skills': {},
-                                'detection_type': det['type'],
-                                'confidence': det['conf'],
-                                'class_id': det.get('class_id', -1),
-                                'original_class': det.get('class_name', 'Unknown')
-                            }
-                        }
-                        batch_optimized_nodes.append(node)
-                        item_type_groups[item_type].append(node)
-                    
-                    # 批量插入新对象
-                    if batch_optimized_nodes:
-                        _ = db_manager.upsert_scene_items_batch(scene_id, batch_optimized_nodes)
-                        print(f"✅ 已创建 {len(batch_optimized_nodes)} 个新对象并完成 VLM 优化")
-            else:
-                print("\n=== 第二阶段：未发现新对象，跳过 VLM 优化 ===")
-                
         except Exception as e:
-            print(f"❌ 批量存储对象到数据库时发生错误: {e}")
+            print(f"❌ 处理检测结果时发生错误: {e}")
+            import traceback
+            traceback.print_exc()
     # 无需清理临时目录（已全程使用内存数据）
 
