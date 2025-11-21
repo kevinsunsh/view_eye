@@ -22,7 +22,7 @@ from PIL import Image
 #     OpenEXR = None  # type: ignore
 #     Imath = None  # type: ignore
 from agent_memory.user_info.manager import DBManager as UserInfoManager
-from agent_memory.prompt_manager.scene_iteams_v2.manager import DBManager as SceneItemsManager
+from agent_memory.prompt_manager.scene_iteams.manager import DBManager as SceneItemsManager
 from agent_memory.prompt_manager.scene_info.manager import DBManager as SceneInfoManager
 from agent_memory.prompt_manager.char_instance_info.manager import DBManager as CharInstanceInfoManager
 
@@ -1075,3 +1075,19 @@ def handle_position(user_id:str, chat_id:str):
             traceback.print_exc()
     # 无需清理临时目录（已全程使用内存数据）
 
+def save_view_info_impl(user_id:str, chat_id:str):
+    look_url = f"https://aura-view-eye.tos-cn-beijing.volces.com/assets/{user_id}/{chat_id}/view_data/look.jpg"
+    cam_url = f"https://aura-view-eye.tos-cn-beijing.volces.com/assets/{user_id}/{chat_id}/view_data/cam.json"
+    depth_url = f"https://aura-view-eye.tos-cn-beijing.volces.com/assets/{user_id}/{chat_id}/view_data/depth.png"
+    view_eye_data = os.environ.get("VIEW_EYE_DATA")
+    data_is_local = False
+    if view_eye_data:
+        look_url = f"{view_eye_data}{user_id}/{chat_id}/view_data/look.jpg"
+        cam_url = f"{view_eye_data}{user_id}/{chat_id}/view_data/cam.json"
+        depth_url = f"{view_eye_data}{user_id}/{chat_id}/view_data/depth.png"
+        data_is_local = True
+    os.makedirs(f"{view_eye_data}{user_id}/{chat_id}/save_view_info", exist_ok=True)
+    shutil.copy(look_url, f"{view_eye_data}{user_id}/{chat_id}/save_view_info/look.jpg")
+    shutil.copy(cam_url, f"{view_eye_data}{user_id}/{chat_id}/save_view_info/cam.json")
+    shutil.copy(depth_url, f"{view_eye_data}{user_id}/{chat_id}/save_view_info/depth.png")
+    return {"message": "success"}
