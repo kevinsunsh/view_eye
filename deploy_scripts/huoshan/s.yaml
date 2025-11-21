@@ -6,7 +6,7 @@ vars:
   sid: "vieweyeservice"
   region: "cn-beijing"
   functionName: "view-eye-service-function"
-  version: "0.0.49"
+  version: "0.0.53"
 
 resources:
   view_eye_service:
@@ -33,6 +33,8 @@ resources:
             Value: /mnt/auto/models/yoloe/
           - Key: VIEW_EYE_DATA
             Value: /mnt/auto/assets/
+          - Key: SCENE_BAKE_DATA
+            Value: /mnt/auto/scene_assets/
           - Key: EASYOCR_MODEL_DIR
             Value: /mnt/auto/models/ocr/
         VpcConfig:

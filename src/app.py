@@ -3,7 +3,8 @@ import uvicorn
 from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from view import handle_position
+from view import handle_position, save_view_info_impl
+from scene_bake import scene_bake_entities
 load_dotenv()
 
 app = FastAPI(
@@ -37,6 +38,21 @@ async def view_eye(request: Request):
     user_id = body.get("user_id", "")
     position = handle_position(user_id, chat_id)
     return {"message": "success", "position": position}
+
+@app.post("/v1/save_view")
+async def save_view_info(request: Request):
+    body = await request.json()
+    chat_id = body.get("chat_id", "")
+    user_id = body.get("user_id", "")
+    position = save_view_info_impl(user_id, chat_id)
+    return {"message": "success", "position": position}
+
+@app.post("/v1/scene_bake")
+async def scene_bake(request: Request):
+    body = await request.json()
+    scene_name = body.get("scene_name", "")
+    scene_bake_entities(scene_name)
+    return {"message": "success"}
 
 if __name__ == "__main__":
     # 端口优先级：BYTEFAAS_FUNC_PORT > PORT > SERVER_PORT > 8000
